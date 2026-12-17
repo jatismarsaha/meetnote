@@ -1,9 +1,11 @@
-"""meetnote: record meetings and turn them into local, timestamped notes with faster-whisper."""
+"""meetnote: record meetings and turn them into local, timestamped notes with Whisper (MLX on Apple GPU, or faster-whisper)."""
 import argparse
 import ctypes
+import importlib.util
 import datetime as dt
 import json
 import os
+import platform
 import plistlib
 import queue
 import re
@@ -25,10 +27,56 @@ NOTES_DIR = Path.home() / "MeetNotes"
 warnings.filterwarnings("ignore", message=".*encountered in matmul")
 
 
-def load_model(name):
-    from faster_whisper import WhisperModel
-    print(f"Loading model '{name}' (first run downloads it)...", file=sys.stderr)
-    return WhisperModel(name, device="cpu", compute_type="int8")
+MLX_REPOS = {"large-v3-turbo": "mlx-community/whisper-large-v3-turbo", "turbo": "mlx-community/whisper-large-v3-turbo",
+             "distil-large-v3": "mlx-community/distil-whisper-large-v3"}
+
+
+def mlx_available():
+    return sys.platform == "darwin" and platform.machine() == "arm64" and importlib.util.find_spec("mlx_whisper")
+
+
+class FasterEngine:
+    """faster-whisper on the CPU: works on every Mac."""
+    def __init__(self, name):
+        from faster_whisper import WhisperModel
+        self.model = WhisperModel("large-v3-turbo" if name == "turbo" else name, device="cpu", compute_type="int8")
+
+    def segments(self, audio, language=None, context=None):
+        segs, info = self.model.transcribe(audio, vad_filter=True, beam_size=5, **whisper_opts(language, context))
+        return [(s.start, s.end, s.text.strip()) for s in segs], info.language, info.duration
+
+
+class MlxEngine:
+    """MLX on the Apple Silicon GPU: ~3x faster than CPU, and keeps mixed-language speech as spoken."""
+    def __init__(self, name):
+        self.repo = name if "/" in name else MLX_REPOS.get(name, f"mlx-community/whisper-{name}-mlx")
+
+    def segments(self, audio, language=None, context=None):
+        import mlx_whisper
+        from faster_whisper import decode_audio  # reads any audio/video file without needing ffmpeg
+        from faster_whisper.vad import SpeechTimestampsMap, collect_chunks, get_speech_timestamps
+        if isinstance(audio, str):
+            audio = decode_audio(audio, sampling_rate=RATE)
+        # MLX has no voice filter, and Whisper invents text ("Thank you.") in silence:
+        # transcribe only the speech, then map times back to the full recording.
+        speech = get_speech_timestamps(audio)
+        if not speech:
+            return [], language or "unknown", len(audio) / RATE
+        opts = whisper_opts(language, context)
+        opts.pop("multilingual")  # MLX already switches language within a meeting
+        r = mlx_whisper.transcribe(np.concatenate(collect_chunks(audio, speech)[0]),
+                                   path_or_hf_repo=self.repo, verbose=None, **opts)
+        t = SpeechTimestampsMap(speech, RATE)
+        segs = [(t.get_original_time(s["start"]), t.get_original_time(s["end"], is_end=True), s["text"].strip())
+                for s in r["segments"]]
+        return segs, r["language"], len(audio) / RATE
+
+
+def load_model(name, engine="auto"):
+    use_mlx = engine == "mlx" or (engine == "auto" and mlx_available())
+    print(f"Loading model '{name}' on {'Apple GPU (MLX)' if use_mlx else 'CPU'} (first run downloads it)...",
+          file=sys.stderr)
+    return MlxEngine(name) if use_mlx else FasterEngine(name)
 
 
 def ts(seconds):
@@ -37,19 +85,26 @@ def ts(seconds):
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+# Whisper has no "Hinglish" language; decoding as Hindi with a romanized example prompt
+# keeps mixed Hindi-English speech in Roman script instead of Devanagari or an English translation.
+HINGLISH_PROMPT = "Haan, toh aaj ki meeting mein hum project ke baare mein baat karenge. Deadline Friday hai, okay?"
+
+
+def whisper_opts(language=None, context=None):
+    if language and language.lower() == "hinglish":
+        return {"language": "hi", "initial_prompt": HINGLISH_PROMPT + (" " + context if context else ""),
+                "multilingual": False}
+    # with no language given, detect it per stretch of audio so meetings that switch languages work
+    return {"language": language, "initial_prompt": context, "multilingual": language is None}
+
+
 def transcribe(model, audio, language=None, context=None):
     """Return list of (start, end, text). `audio` is a file path or float32 16 kHz array."""
-    segments, info = model.transcribe(
-        audio, language=language, initial_prompt=context,
-        vad_filter=True, beam_size=5,
-    )
-    out = []
-    for seg in segments:
-        text = seg.text.strip()
-        if text:
-            out.append((seg.start, seg.end, text))
-            print(f"[{ts(seg.start)}] {text}", flush=True)
-    return out, info.language, info.duration
+    segments, lang, duration = model.segments(audio, language, context)
+    out = [s for s in segments if s[2]]
+    for start, _, text in out:
+        print(f"[{ts(start)}] {text}", flush=True)
+    return out, lang, duration
 
 
 def summarize(transcript_text, ollama_model):
@@ -104,18 +159,44 @@ def finish(args, model, audio_path, folder):
         summary = summarize("\n".join(f"[{ts(s)}] {t}" for s, _, t in segments), args.ollama_model)
     md = write_notes(folder, args.title, segments, language, duration, summary, audio_path.name)
     print(f"\nSaved: {md}")
+    return md
+
+
+def record_to(path, device=None, stop=None, on_chunk=None):
+    """Record the mic to a 16 kHz WAV until `stop` is set or Ctrl+C."""
+    import sounddevice as sd
+    q = queue.Queue()
+    stop = stop or threading.Event()
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(RATE)
+
+        def write(data):
+            # write every chunk to disk immediately so a crash never loses the meeting
+            wf.writeframes((np.clip(data, -1, 1) * 32767).astype(np.int16).tobytes())
+            if on_chunk:
+                on_chunk(data)
+
+        try:
+            with sd.InputStream(samplerate=RATE, channels=1, dtype="float32", device=device,
+                                callback=lambda indata, frames, t, status: q.put(indata[:, 0].copy())):
+                while not stop.is_set():
+                    try:
+                        write(q.get(timeout=0.2))
+                    except queue.Empty:
+                        pass
+        except KeyboardInterrupt:
+            pass
+        while not q.empty():
+            write(q.get())
 
 
 def cmd_record(args):
-    import sounddevice as sd
-    model = load_model(args.model)
+    model = load_model(args.model, args.engine)
     folder = make_folder(args.title)
     audio_path = folder / "audio.wav"
-    q = queue.Queue()
-    live = []  # buffer of float32 chunks for the live preview
-
-    def on_audio(indata, frames, time, status):
-        q.put(indata.copy())
+    live, live_q = [], queue.Queue()
 
     def live_preview():
         # shortcut: preview chunks are cut every N seconds so words at the edges can be clipped;
@@ -124,39 +205,20 @@ def cmd_record(args):
             chunk = live_q.get()
             if chunk is None:
                 return
-            segs, _ = model.transcribe(chunk, language=args.language, initial_prompt=args.context, vad_filter=True)
-            for seg in segs:
-                if seg.text.strip():
-                    print(f"  … {seg.text.strip()}", flush=True)
+            for _, _, text in model.segments(chunk, args.language, args.context)[0]:
+                if text:
+                    print(f"  … {text}", flush=True)
 
-    live_q = queue.Queue()
-    worker = threading.Thread(target=live_preview, daemon=True)
+    def on_chunk(data):
+        live.append(data)
+        if sum(len(c) for c in live) >= RATE * args.chunk:
+            live_q.put(np.concatenate(live))
+            live.clear()
+
     if args.live:
-        worker.start()
-
+        threading.Thread(target=live_preview, daemon=True).start()
     print(f"Recording to {audio_path}\nPress Ctrl+C to stop.\n", file=sys.stderr)
-    with wave.open(str(audio_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(RATE)
-        try:
-            with sd.InputStream(samplerate=RATE, channels=1, dtype="float32",
-                                device=args.device, callback=on_audio):
-                pending = 0
-                while True:
-                    data = q.get()
-                    # write every chunk to disk immediately so a crash never loses the meeting
-                    wf.writeframes((np.clip(data[:, 0], -1, 1) * 32767).astype(np.int16).tobytes())
-                    if args.live:
-                        live.append(data[:, 0])
-                        pending += len(data)
-                        if pending >= RATE * args.chunk:
-                            live_q.put(np.concatenate(live))
-                            live.clear()
-                            pending = 0
-        except KeyboardInterrupt:
-            while not q.empty():
-                wf.writeframes((np.clip(q.get()[:, 0], -1, 1) * 32767).astype(np.int16).tobytes())
+    record_to(audio_path, args.device, on_chunk=on_chunk if args.live else None)
     live_q.put(None)
     print("\nStopped.", file=sys.stderr)
     finish(args, model, audio_path, folder)
@@ -168,7 +230,7 @@ def cmd_transcribe(args):
         sys.exit(f"File not found: {src}")
     if args.title == "Meeting":
         args.title = src.stem
-    model = load_model(args.model)
+    model = load_model(args.model, args.engine)
     finish(args, model, src, make_folder(args.title))
 
 
@@ -213,7 +275,7 @@ def ask_to_start():
 
 
 def record_cmd(args):
-    cmd = [sys.executable, "-m", "meetnote", "record", "-m", args.model]
+    cmd = [sys.executable, "-m", "meetnote", "record", "-m", args.model, "--engine", args.engine]
     if args.language:
         cmd += ["-l", args.language]
     if args.summarize:
@@ -234,7 +296,7 @@ def install_agent(args):
     log = str(NOTES_DIR / "watch.log")
     NOTES_DIR.mkdir(exist_ok=True)
     prog = record_cmd(args)
-    prog[3] = "watch"  # same options, but run the watcher
+    prog[3] = args.cmd  # same options, but run the watcher or the menu bar app
     PLIST.parent.mkdir(parents=True, exist_ok=True)
     PLIST.write_bytes(plistlib.dumps({
         "Label": "com.meetnote.watch", "ProgramArguments": prog,
@@ -243,7 +305,7 @@ def install_agent(args):
     target = f"gui/{os.getuid()}"
     subprocess.run(["launchctl", "bootout", target, str(PLIST)], capture_output=True)
     subprocess.run(["launchctl", "bootstrap", target, str(PLIST)], check=True)
-    print(f"meetnote will now watch for meetings in the background, and at every login.\nLog: {log}")
+    print(f"meetnote {args.cmd} will now run in the background, and at every login.\nLog: {log}")
 
 
 def uninstall_agent():
@@ -271,15 +333,116 @@ def cmd_watch(args):
         time.sleep(args.interval)
 
 
+def notify(text):
+    subprocess.run(["osascript", "-e", f'display notification "{text}" with title "meetnote"'])
+
+
+def cmd_app(args):
+    if args.install:
+        return install_agent(args)
+    if args.uninstall:
+        return uninstall_agent()
+    import rumps
+
+    class MeetnoteApp(rumps.App):
+        # AppKit must only be touched on the main thread, so worker threads set self.state
+        # and the 1-second timer redraws the menu from it.
+        def __init__(self):
+            super().__init__("meetnote", title="🎙", quit_button=None)
+            self.toggle_item = rumps.MenuItem("Start recording", callback=self.toggle)
+            self.watch_item = rumps.MenuItem("Ask when a meeting starts", callback=self.toggle_watch)
+            self.watch_item.state = True
+            self.menu = [
+                self.toggle_item, None,
+                rumps.MenuItem("Open notes folder", callback=lambda _: subprocess.run(["open", str(NOTES_DIR)])),
+                self.watch_item, None,
+                rumps.MenuItem("Quit meetnote", callback=self.quit),
+            ]
+            self.state, self.started, self.model = "idle", 0.0, None
+            self.want_start = self.asking = False
+            self.was_busy = mic_in_use()
+            self.timer = rumps.Timer(self.tick, 1)
+            self.timer.start()
+
+        def tick(self, _):
+            if self.want_start:
+                self.want_start = False
+                self.start()
+            if self.state == "recording":
+                self.title = f"🔴 {ts(time.time() - self.started)}"
+                self.toggle_item.title = "Stop & save notes"
+                self.was_busy = True  # our own recording keeps the mic on
+                return
+            self.title = "⏳" if self.state == "saving" else "🎙"
+            self.toggle_item.title = "Saving notes…" if self.state == "saving" else "Start recording"
+            busy = mic_in_use()
+            if busy and not self.was_busy and self.watch_item.state and self.state == "idle" and not self.asking:
+                self.asking = True
+                threading.Thread(target=self.ask, daemon=True).start()
+            self.was_busy = busy
+
+        def ask(self):
+            self.want_start = ask_to_start()
+            self.asking = False
+
+        def toggle(self, _):
+            if self.state == "idle":
+                self.start()
+            elif self.state == "recording":
+                self.stop_evt.set()
+                self.state = "saving"
+
+        def toggle_watch(self, item):
+            item.state = not item.state
+
+        def start(self):
+            if self.state != "idle":
+                return
+            self.folder = make_folder(args.title)
+            self.audio = self.folder / "audio.wav"
+            self.stop_evt = threading.Event()
+            self.started, self.state = time.time(), "recording"
+            self.worker = threading.Thread(target=self.record_and_save, daemon=True)
+            self.worker.start()
+
+        def record_and_save(self):
+            try:
+                record_to(self.audio, args.device, self.stop_evt)
+                self.state = "saving"
+                if self.model is None:
+                    self.model = load_model(args.model, args.engine)
+                md = finish(args, self.model, self.audio, self.folder)
+                notify("Meeting notes saved")
+                subprocess.run(["open", str(md)])
+            except Exception as e:  # keep the menu bar app alive; the audio stays on disk
+                notify(f"Error: {e}. Audio kept in {self.folder}")
+            self.state = "idle"
+
+        def quit(self, _):
+            if self.state == "recording":
+                self.stop_evt.set()
+                time.sleep(0.5)  # let the recorder close the WAV file cleanly
+                notify(f"Recording saved without notes. Run: meetnote transcribe {self.audio}")
+            rumps.quit_application()
+
+    app = MeetnoteApp()
+    from AppKit import NSApplication
+    NSApplication.sharedApplication().setActivationPolicy_(1)  # accessory: menu bar only, no Dock icon
+    app.run()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="meetnote", description="Local meeting recorder + transcriber (faster-whisper).")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-t", "--title", default="Meeting", help="meeting title (used for the folder name)")
-    common.add_argument("-m", "--model", default="small",
-                        help="whisper model: tiny, base, small, medium, large-v3, distil-large-v3 (default: small)")
-    common.add_argument("-l", "--language", default=None, help="language code like en, hi; default auto-detect")
+    common.add_argument("-m", "--model", default="large-v3-turbo",
+                        help="whisper model: tiny, base, small, medium, large-v2, large-v3, large-v3-turbo, "
+                             "distil-large-v3, or a Hugging Face repo (default: large-v3-turbo)")
+    common.add_argument("--engine", choices=["auto", "mlx", "faster"], default="auto",
+                        help="auto: MLX on the Apple Silicon GPU if installed, else faster-whisper on the CPU")
+    common.add_argument("-l", "--language", default=None, help="language code like en, hi, bn, or 'hinglish' for Hindi+English in Roman script; default auto-detect (handles switching)")
     common.add_argument("-c", "--context", default=None,
                         help="names, acronyms or topic to improve accuracy, e.g. 'Q3 roadmap, Priya, Kubernetes'")
     common.add_argument("-s", "--summarize", action="store_true",
@@ -304,6 +467,12 @@ def main(argv=None):
     w.add_argument("--uninstall", action="store_true", help="stop and remove the background watcher")
     w.add_argument("--interval", type=float, default=2, help="seconds between mic checks (default 2)")
     w.set_defaults(func=cmd_watch)
+
+    a = sub.add_parser("app", parents=[common], help="menu bar app: start/stop recording, meeting popup built in")
+    a.add_argument("-d", "--device", type=int, default=None, help="input device number (see `meetnote devices`)")
+    a.add_argument("--install", action="store_true", help="run the menu bar app at every login (replaces `watch --install`)")
+    a.add_argument("--uninstall", action="store_true", help="stop and remove it from login")
+    a.set_defaults(func=cmd_app)
 
     args = p.parse_args(argv)
     args.func(args)

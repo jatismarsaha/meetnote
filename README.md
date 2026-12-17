@@ -1,6 +1,6 @@
 # meetnote
 
-Record a meeting on your Mac and get a timestamped transcript and notes. Everything runs locally with [faster-whisper](https://github.com/SYSTRAN/faster-whisper), so no audio leaves your machine.
+Record a meeting on your Mac and get a timestamped transcript and notes. Everything runs locally, so no audio leaves your machine. On Apple Silicon Macs it runs Whisper on the GPU with [MLX](https://github.com/ml-explore/mlx-examples/tree/main/whisper); other Macs use [faster-whisper](https://github.com/SYSTRAN/faster-whisper) on the CPU.
 
 ## Install
 
@@ -17,9 +17,24 @@ If `meetnote` isn't found after installing, add pip's bin folder to your PATH:
 echo 'export PATH="$HOME/Library/Python/3.9/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
 
-The first run downloads the Whisper model (`small` is about 500 MB).
+The first run downloads the Whisper model (the default, `large-v3-turbo`, is about 1.6 GB). On Apple Silicon the install is about 750 MB, because MLX brings PyTorch with it.
 
-## Use
+## Menu bar app (easiest)
+
+```bash
+meetnote app --install
+```
+
+A 🎙 icon appears in your menu bar, and comes back after every restart:
+
+- **Start recording**: the icon turns into 🔴 with a timer.
+- **Stop & save notes**: shows ⏳ while it transcribes, then opens `notes.md`.
+- **Ask when a meeting starts** (on by default): when Zoom, Teams, Meet or any app turns your mic on, a popup asks whether to start taking notes.
+- **Open notes folder**.
+
+Remove it with `meetnote app --uninstall`. It replaces `meetnote watch --install`, so install only one of them. If you use a menu bar manager such as Bartender, Ice or the « button, the icon may start out hidden: hold ⌘ and drag 🎙 into the visible part of the menu bar.
+
+## Use from the Terminal
 
 ```bash
 meetnote record -t "Weekly sync"
@@ -61,12 +76,31 @@ Turn it off any time with `meetnote watch --uninstall`. Options like `-m small -
 | Option | What it does |
 |---|---|
 | `-t "Title"` | meeting name |
-| `-m small` | model: `tiny`, `base`, `small` (default), `medium`, `large-v3`, `distil-large-v3`. Bigger is more accurate and slower |
-| `-l en` | language; auto-detected if omitted (works for Hindi, Bengali and ~100 others) |
+| `-m large-v3-turbo` | model: `tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3`, `large-v3-turbo` (default), `distil-large-v3`, or any Hugging Face repo such as `mlx-community/whisper-large-v3-mlx` |
+| `--engine auto` | `auto` (MLX on the GPU if available), `mlx`, or `faster` (CPU) |
+| `-l en` | language code (`en`, `hi`, `bn`, `ta`, …) or `hinglish`; auto-detected if omitted |
 | `-c "Priya, Q3 roadmap, K8s"` | names and jargon to help spelling |
 | `-s` | add summary, decisions, action items and open questions (needs [Ollama](https://ollama.com)) |
 | `-d 3` | record from input device 3 (`meetnote devices` lists them) |
 | `--no-live` | skip the live transcript while recording |
+
+### Languages
+
+Whisper understands about 100 languages. Leave `-l` out and it detects the language as it goes, so a meeting that switches between English and Hindi keeps each part as spoken, for example *"आज की meeting में हम project deadline के बारे में बात करेंगे"*.
+
+- **Hinglish in Roman letters:** `-l hinglish` gives *"Aaj ki meeting mein hum project deadline ke baare mein baat karenge"*.
+- **Bengali, Tamil and other languages that look alike:** auto-detect can mistake one for another (Bengali as Hindi, for example). Set the language, such as `-l bn`, to be sure.
+
+### Speed
+
+Tested with `large-v3-turbo` on an M-series MacBook Air, on one minute of audio:
+
+| Engine | Time |
+|---|---|
+| MLX, Apple GPU (default) | ~11 s |
+| faster-whisper, CPU (`--engine faster`) | ~41 s |
+
+A one-hour meeting takes roughly 10–15 minutes to transcribe on the GPU. For faster results, use `-m small` (quicker, but less accurate for Indian languages).
 
 ### Summaries (optional)
 
