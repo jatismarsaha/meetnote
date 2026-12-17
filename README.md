@@ -122,6 +122,10 @@ The mic only hears you (and the other side if you're on speakers). To capture bo
 
 The first recording asks for microphone permission for your Terminal app. If it sits at "Recording…" with no live text, allow your terminal in **System Settings → Privacy & Security → Microphone** and run it again.
 
+## Update
+
+Run the same install command again. Bump `version` in `pyproject.toml` whenever you change the code, or pip won't see an update.
+
 ## Test
 
 ```bash
