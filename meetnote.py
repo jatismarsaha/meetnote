@@ -1,11 +1,17 @@
 """meetnote: record meetings and turn them into local, timestamped notes with faster-whisper."""
 import argparse
+import ctypes
 import datetime as dt
 import json
+import os
+import plistlib
 import queue
 import re
+import shlex
+import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import warnings
 import wave
@@ -173,6 +179,98 @@ def cmd_devices(args):
             print(f"{i}: {d['name']}")
 
 
+def _fourcc(code):
+    return int.from_bytes(code.encode(), "big")
+
+
+class _Addr(ctypes.Structure):
+    _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32), ("element", ctypes.c_uint32)]
+
+
+def mic_in_use():
+    """True if any app is using the default microphone (CoreAudio 'is running somewhere')."""
+    # shortcut: only checks the default input device; check every input device if a meeting app uses a non-default mic.
+    ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+    dev, val = ctypes.c_uint32(0), ctypes.c_uint32(0)
+    size = ctypes.c_uint32(4)
+    addr = _Addr(_fourcc("dIn "), _fourcc("glob"), 0)  # kAudioHardwarePropertyDefaultInputDevice
+    if ca.AudioObjectGetPropertyData(1, ctypes.byref(addr), 0, None, ctypes.byref(size), ctypes.byref(dev)) or not dev.value:
+        return False
+    size = ctypes.c_uint32(4)
+    addr = _Addr(_fourcc("gone"), _fourcc("glob"), 0)  # kAudioDevicePropertyDeviceIsRunningSomewhere
+    if ca.AudioObjectGetPropertyData(dev, ctypes.byref(addr), 0, None, ctypes.byref(size), ctypes.byref(val)):
+        return False
+    return bool(val.value)
+
+
+def ask_to_start():
+    """Mac popup; True if the user clicks Start. Times out as 'no' after 60 s."""
+    script = ('display dialog "Your microphone just turned on. Looks like a meeting started.\\n\\n'
+              'Start taking notes with meetnote?" with title "meetnote" buttons {"Not now", "Start"} '
+              'default button "Start" giving up after 60')
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    return "button returned:Start" in r.stdout and "gave up:true" not in r.stdout
+
+
+def record_cmd(args):
+    cmd = [sys.executable, "-m", "meetnote", "record", "-m", args.model]
+    if args.language:
+        cmd += ["-l", args.language]
+    if args.summarize:
+        cmd += ["-s", "--ollama-model", args.ollama_model]
+    return cmd
+
+
+def open_recording_window(args):
+    cmd = " ".join(shlex.quote(c) for c in record_cmd(args)).replace("\\", "\\\\").replace('"', '\\"')
+    subprocess.run(["osascript", "-e", f'tell application "Terminal" to do script "{cmd}"',
+                    "-e", 'tell application "Terminal" to activate'])
+
+
+PLIST = Path.home() / "Library/LaunchAgents/com.meetnote.watch.plist"
+
+
+def install_agent(args):
+    log = str(NOTES_DIR / "watch.log")
+    NOTES_DIR.mkdir(exist_ok=True)
+    prog = record_cmd(args)
+    prog[3] = "watch"  # same options, but run the watcher
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_bytes(plistlib.dumps({
+        "Label": "com.meetnote.watch", "ProgramArguments": prog,
+        "RunAtLoad": True, "KeepAlive": True, "StandardOutPath": log, "StandardErrorPath": log,
+    }))
+    target = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", target, str(PLIST)], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", target, str(PLIST)], check=True)
+    print(f"meetnote will now watch for meetings in the background, and at every login.\nLog: {log}")
+
+
+def uninstall_agent():
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(PLIST)], capture_output=True)
+    if PLIST.exists():
+        PLIST.unlink()
+    print("Background watcher removed.")
+
+
+def cmd_watch(args):
+    if args.install:
+        return install_agent(args)
+    if args.uninstall:
+        return uninstall_agent()
+    print("Watching for meetings (mic turning on). Ctrl+C to quit.", flush=True)
+    was_busy = mic_in_use()  # don't pop up for a mic that was already on when we started
+    while True:
+        busy = mic_in_use()
+        if busy and not was_busy:
+            print(f"{dt.datetime.now():%H:%M} mic turned on, asking", flush=True)
+            if ask_to_start():
+                open_recording_window(args)
+        # ask once per mic session: re-arm only after the mic goes idle again
+        was_busy = busy
+        time.sleep(args.interval)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="meetnote", description="Local meeting recorder + transcriber (faster-whisper).")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -199,6 +297,13 @@ def main(argv=None):
     t.set_defaults(func=cmd_transcribe)
 
     sub.add_parser("devices", help="list microphones / input devices").set_defaults(func=cmd_devices)
+
+    w = sub.add_parser("watch", parents=[common],
+                       help="pop up and offer to take notes whenever a meeting turns your mic on")
+    w.add_argument("--install", action="store_true", help="run the watcher in the background and at every login")
+    w.add_argument("--uninstall", action="store_true", help="stop and remove the background watcher")
+    w.add_argument("--interval", type=float, default=2, help="seconds between mic checks (default 2)")
+    w.set_defaults(func=cmd_watch)
 
     args = p.parse_args(argv)
     args.func(args)

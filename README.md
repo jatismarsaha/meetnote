@@ -40,6 +40,22 @@ Already have a recording (mp3, m4a, mp4, wav, …)?
 meetnote transcribe ~/Downloads/call.m4a
 ```
 
+### Pop up automatically when a meeting starts
+
+```bash
+meetnote watch
+```
+
+When Zoom, Teams, Google Meet (or any app) turns your microphone on, a popup asks **Start taking notes?** Click **Start** and a Terminal window opens and records; press Ctrl+C there when the meeting ends. The watcher never records or listens by itself: it only checks every 2 seconds whether the mic is on, and asks once per call.
+
+`meetnote watch` runs only while that terminal is open. To have it always running, including after a restart:
+
+```bash
+meetnote watch --install
+```
+
+Turn it off any time with `meetnote watch --uninstall`. Options like `-m small -s` given to `watch` are used for the recordings it starts. The first time, macOS asks to let it control Terminal: click OK.
+
 ### Options
 
 | Option | What it does |
