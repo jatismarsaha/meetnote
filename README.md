@@ -4,7 +4,7 @@ Record a meeting on your Mac and get a timestamped transcript and notes. Everyth
 
 ## Install
 
-Needs Python 3.9+ (already on macOS). The pip upgrade is needed because the pip bundled with macOS is too old to install this package.
+Needs Python 3.9+ (already on macOS) and, for the menu bar app, Apple's Command Line Tools (`xcode-select --install`). The pip upgrade is needed because the pip bundled with macOS is too old to install this package.
 
 ```bash
 python3 -m pip install --user --upgrade pip
@@ -17,7 +17,7 @@ If `meetnote` isn't found after installing, add pip's bin folder to your PATH:
 echo 'export PATH="$HOME/Library/Python/3.9/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
 
-The first run downloads the Whisper model (the default, `large-v3-turbo`, is about 1.6 GB). On Apple Silicon the install is about 750 MB, because MLX brings PyTorch with it.
+The first run downloads the Whisper model (the default, `large-v3-turbo`, is about 1.6 GB). On Apple Silicon the install itself is about 900 MB, mostly PyTorch (~340 MB), which mlx-whisper brings with it.
 
 ## Menu bar app (easiest)
 
@@ -32,8 +32,9 @@ A 🎙 icon appears in your menu bar, and comes back after every restart:
 - **Ask when a meeting starts** (on by default): when Zoom, Teams, Meet or any app turns your mic on, a popup asks whether to start taking notes.
 - **Stop when the meeting ends** (on by default): once the meeting app has let go of the mic for 20 seconds, recording stops, the notes are saved and you get a notification. A recording with no meeting app, such as an in-person meeting, keeps going until you stop it.
 - **Open notes folder**.
+- **Quit meetnote**: if a recording is running, it saves the notes first, then quits.
 
-This puts **meetnote.app** in your Applications folder and starts it at every login. The first time it opens, macOS asks to let meetnote use the microphone: click **Allow**. If the mic is ever blocked, meetnote tells you and opens the Microphone settings page. Remove it with `meetnote app --uninstall`. It replaces `meetnote watch --install`, so install only one of them. If you use a menu bar manager such as Bartender, Ice or the « button, the icon may start out hidden: hold ⌘ and drag 🎙 into the visible part of the menu bar.
+This puts **meetnote.app** in your Applications folder and starts it at every login. The first time it opens, macOS asks to let meetnote use the microphone: click **Allow**. If no prompt appears and meetnote says it heard no sound, run `tccutil reset Microphone com.meetnote.app`, then `meetnote app --install` again. If the mic is ever blocked, meetnote tells you and opens the Microphone settings page. Remove it with `meetnote app --uninstall`. It replaces `meetnote watch --install`, so install only one of them. If you use a menu bar manager such as Bartender, Ice or the « button, the icon may start out hidden: hold ⌘ and drag 🎙 into the visible part of the menu bar.
 
 ## Use from the Terminal
 
@@ -88,10 +89,17 @@ Turn it off any time with `meetnote watch --uninstall`. Options like `-m small -
 | `-s` | add summary, decisions, action items and open questions (needs [Ollama](https://ollama.com)) |
 | `-d 3` | record from input device 3 (`meetnote devices` lists them) |
 | `--no-live` | skip the live transcript while recording |
+| `--chunk 15` | seconds of audio per live transcript line (at least 5) |
+| `--ollama-model llama3.2` | Ollama model for `-s` |
+| `--end-after 20` | seconds the meeting app must be off the mic before recording stops |
+| `--no-auto-stop` | record until Ctrl+C, even after the meeting app leaves the mic |
+| `--interval 2` | `watch` only: seconds between mic checks |
+
+`app --install` and `watch --install` keep the options you give them.
 
 ### Languages
 
-Whisper understands about 100 languages. Leave `-l` out and it detects the language as it goes, so a meeting that switches between English and Hindi keeps each part as spoken, for example *"आज की meeting में हम project deadline के बारे में बात करेंगे"*.
+Whisper understands about 100 languages. Leave `-l` out and it detects the language. On the GPU (MLX) it detects it once, from the first 30 seconds; with `--engine faster` it detects it for each stretch of speech, so a meeting that switches between English and Hindi keeps each part as spoken.
 
 - **Hinglish in Roman letters:** `-l hinglish` gives *"Aaj ki meeting mein hum project deadline ke baare mein baat karenge"*.
 - **Bengali, Tamil and other languages that look alike:** auto-detect can mistake one for another (Bengali as Hindi, for example). Set the language, such as `-l bn`, to be sure.
@@ -129,9 +137,20 @@ The first recording asks for microphone permission for your Terminal app. If it 
 
 ## Update
 
-Run the same install command again. Bump `version` in `pyproject.toml` whenever you change the code, or pip won't see an update.
+Run the same install command again, then `meetnote app --install` (or `meetnote watch --install`) so the background app uses the new version.
 
-## Test
+## Uninstall
+
+```bash
+meetnote app --uninstall        # or: meetnote watch --uninstall
+python3 -m pip uninstall meetnote
+```
+
+Your notes stay in `~/MeetNotes`.
+
+## Develop
+
+Bump `version` in `pyproject.toml` whenever you change the code, or pip won't see an update. Run the tests with:
 
 ```bash
 python3 test_meetnote.py
