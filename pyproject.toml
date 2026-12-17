@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meetnote"
+version = "0.1.0"
+description = "Record meetings on your Mac and get local, timestamped notes with faster-whisper"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["faster-whisper>=1.0", "sounddevice>=0.4", "numpy"]
+
+[project.scripts]
+meetnote = "meetnote:main"
+
+[tool.setuptools]
+py-modules = ["meetnote"]
