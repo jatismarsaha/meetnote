@@ -9,6 +9,7 @@ import platform
 import plistlib
 import queue
 import re
+import shutil
 import shlex
 import subprocess
 import sys
@@ -217,8 +218,12 @@ def cmd_record(args):
 
     if args.live:
         threading.Thread(target=live_preview, daemon=True).start()
-    print(f"Recording to {audio_path}\nPress Ctrl+C to stop.\n", file=sys.stderr)
-    record_to(audio_path, args.device, on_chunk=on_chunk if args.live else None)
+    stop = threading.Event()
+    if args.auto_stop:
+        threading.Thread(target=stop_when_meeting_ends, args=(stop, args.end_after), daemon=True).start()
+    print(f"Recording to {audio_path}\nPress Ctrl+C to stop"
+          f"{' (or it stops by itself when the meeting app leaves the mic)' if args.auto_stop else ''}.\n", file=sys.stderr)
+    record_to(audio_path, args.device, stop, on_chunk=on_chunk if args.live else None)
     live_q.put(None)
     print("\nStopped.", file=sys.stderr)
     finish(args, model, audio_path, folder)
@@ -249,20 +254,51 @@ class _Addr(ctypes.Structure):
     _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32), ("element", ctypes.c_uint32)]
 
 
-def mic_in_use():
-    """True if any app is using the default microphone (CoreAudio 'is running somewhere')."""
-    # shortcut: only checks the default input device; check every input device if a meeting app uses a non-default mic.
+def _prop(obj, selector, ctype):
     ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
-    dev, val = ctypes.c_uint32(0), ctypes.c_uint32(0)
-    size = ctypes.c_uint32(4)
-    addr = _Addr(_fourcc("dIn "), _fourcc("glob"), 0)  # kAudioHardwarePropertyDefaultInputDevice
-    if ca.AudioObjectGetPropertyData(1, ctypes.byref(addr), 0, None, ctypes.byref(size), ctypes.byref(dev)) or not dev.value:
-        return False
-    size = ctypes.c_uint32(4)
-    addr = _Addr(_fourcc("gone"), _fourcc("glob"), 0)  # kAudioDevicePropertyDeviceIsRunningSomewhere
-    if ca.AudioObjectGetPropertyData(dev, ctypes.byref(addr), 0, None, ctypes.byref(size), ctypes.byref(val)):
-        return False
-    return bool(val.value)
+    val, size = ctype(), ctypes.c_uint32(ctypes.sizeof(ctype))
+    addr = _Addr(_fourcc(selector), _fourcc("glob"), 0)
+    err = ca.AudioObjectGetPropertyData(obj, ctypes.byref(addr), 0, None, ctypes.byref(size), ctypes.byref(val))
+    return None if err else val.value
+
+
+def mic_users():
+    """PIDs of apps recording from any mic right now, or None if this macOS (before 14.2) can't tell."""
+    ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+    addr, size = _Addr(_fourcc("prs#"), _fourcc("glob"), 0), ctypes.c_uint32(0)  # kAudioHardwarePropertyProcessObjectList
+    if ca.AudioObjectGetPropertyDataSize(1, ctypes.byref(addr), 0, None, ctypes.byref(size)):
+        return None
+    procs = (ctypes.c_uint32 * (size.value // 4))()
+    if ca.AudioObjectGetPropertyData(1, ctypes.byref(addr), 0, None, ctypes.byref(size), procs):
+        return None
+    # 'piri' = kAudioProcessPropertyIsRunningInput, 'ppid' = kAudioProcessPropertyPID
+    return {_prop(p, "ppid", ctypes.c_int32) for p in procs if _prop(p, "piri", ctypes.c_uint32)}
+
+
+def mic_in_use():
+    """True if an app other than meetnote itself is using a microphone."""
+    users = mic_users()
+    if users is not None:
+        return bool(users - {os.getpid()})
+    # older macOS: can only ask whether the default mic is on at all (meetnote's own recording included)
+    dev = _prop(1, "dIn ", ctypes.c_uint32)  # kAudioHardwarePropertyDefaultInputDevice
+    return bool(dev and _prop(dev, "gone", ctypes.c_uint32))  # kAudioDevicePropertyDeviceIsRunningSomewhere
+
+
+def stop_when_meeting_ends(stop, grace=20, on_end=None, poll=2):
+    """Set `stop` once another app has used the mic during this recording and then left it for `grace` seconds.
+    A recording with no meeting app (an in-person meeting) never stops by itself."""
+    seen, quiet_since = False, None
+    while not stop.wait(poll):
+        if mic_in_use():
+            seen, quiet_since = True, None
+        elif seen:
+            quiet_since = quiet_since or time.time()
+            if time.time() - quiet_since >= grace:
+                print("\nThe meeting app let go of the mic: meeting over, stopping.", file=sys.stderr)
+                if on_end:
+                    on_end()
+                stop.set()
 
 
 def ask_to_start():
@@ -290,29 +326,75 @@ def open_recording_window(args):
 
 
 PLIST = Path.home() / "Library/LaunchAgents/com.meetnote.watch.plist"
+APP = Path.home() / "Applications/meetnote.app"
+LAUNCHER_C = r"""
+#include <libgen.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/wait.h>
+extern char **environ;
+int main(void) {
+    char exe[4096], script[4200]; uint32_t n = sizeof exe; pid_t child; int status;
+    if (_NSGetExecutablePath(exe, &n)) return 1;
+    snprintf(script, sizeof script, "%s/../Resources/run.sh", dirname(exe));
+    char *argv[] = {"/bin/sh", script, NULL};
+    if (posix_spawn(&child, "/bin/sh", NULL, NULL, argv, environ)) return 1;
+    waitpid(child, &status, 0);
+    return WEXITSTATUS(status);
+}
+"""
+
+
+def build_app(prog, log):
+    """Wrap the menu bar app in a real .app. macOS silently gives a bare Python process started at login
+    a silent microphone; an app that declares microphone use gets the normal "allow microphone" prompt."""
+    macos = APP / "Contents/MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+    (APP / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "com.meetnote.app", "CFBundleName": "meetnote", "CFBundleExecutable": "meetnote",
+        "CFBundlePackageType": "APPL", "CFBundleVersion": "1", "LSUIElement": True,
+        "NSMicrophoneUsageDescription": "meetnote records your meetings to write notes on this Mac.",
+    }))
+    res = APP / "Contents/Resources"
+    res.mkdir(exist_ok=True)
+    (res / "run.sh").write_text(" ".join(shlex.quote(c) for c in prog) + f" >> {shlex.quote(log)} 2>&1\n")
+    # macOS only asks for the mic on behalf of a compiled app, so the launcher is a tiny C program.
+    # It starts python as a child (not exec) so the mic use is credited to meetnote.app.
+    src = res / "launcher.c"
+    src.write_text(LAUNCHER_C)
+    subprocess.run(["cc", "-O2", "-o", str(macos / "meetnote"), str(src)], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(APP)], check=True, capture_output=True)
 
 
 def install_agent(args):
-    log = str(NOTES_DIR / "watch.log")
+    log = str(NOTES_DIR / f"{args.cmd}.log")
     NOTES_DIR.mkdir(exist_ok=True)
     prog = record_cmd(args)
     prog[3] = args.cmd  # same options, but run the watcher or the menu bar app
+    uninstall_agent(quiet=True)
+    if args.cmd == "app":
+        build_app(prog, log)
+        job = {"ProgramArguments": ["/usr/bin/open", "-a", str(APP)]}  # no KeepAlive: Quit means quit
+    else:
+        job = {"ProgramArguments": prog, "KeepAlive": True, "StandardOutPath": log, "StandardErrorPath": log}
     PLIST.parent.mkdir(parents=True, exist_ok=True)
-    PLIST.write_bytes(plistlib.dumps({
-        "Label": "com.meetnote.watch", "ProgramArguments": prog,
-        "RunAtLoad": True, "KeepAlive": True, "StandardOutPath": log, "StandardErrorPath": log,
-    }))
+    PLIST.write_bytes(plistlib.dumps({"Label": "com.meetnote.watch", "RunAtLoad": True, **job}))
     target = f"gui/{os.getuid()}"
     subprocess.run(["launchctl", "bootout", target, str(PLIST)], capture_output=True)
     subprocess.run(["launchctl", "bootstrap", target, str(PLIST)], check=True)
     print(f"meetnote {args.cmd} will now run in the background, and at every login.\nLog: {log}")
 
 
-def uninstall_agent():
+def uninstall_agent(quiet=False):
     subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(PLIST)], capture_output=True)
+    subprocess.run(["pkill", "-f", "--", "-m meetnote (app|watch)"], capture_output=True)  # not this CLI itself
     if PLIST.exists():
         PLIST.unlink()
-    print("Background watcher removed.")
+    if APP.exists():
+        shutil.rmtree(APP)
+    if not quiet:
+        print("meetnote removed from login.")
 
 
 def cmd_watch(args):
@@ -331,6 +413,17 @@ def cmd_watch(args):
         # ask once per mic session: re-arm only after the mic goes idle again
         was_busy = busy
         time.sleep(args.interval)
+
+
+def mic_works(seconds=1.0):
+    """Open the mic briefly (this is what makes macOS ask for permission) and check it hears anything.
+    macOS answers a blocked mic with pure zeros rather than an error."""
+    import sounddevice as sd
+    audio = sd.rec(int(seconds * RATE), samplerate=RATE, channels=1, dtype="int16", blocking=True)
+    return bool(np.any(audio))
+
+
+MIC_BLOCKED = "macOS is blocking the microphone. Allow meetnote in System Settings > Privacy & Security > Microphone."
 
 
 def notify(text):
@@ -352,10 +445,12 @@ def cmd_app(args):
             self.toggle_item = rumps.MenuItem("Start recording", callback=self.toggle)
             self.watch_item = rumps.MenuItem("Ask when a meeting starts", callback=self.toggle_watch)
             self.watch_item.state = True
+            self.auto_item = rumps.MenuItem("Stop when the meeting ends", callback=self.toggle_watch)
+            self.auto_item.state = True
             self.menu = [
                 self.toggle_item, None,
                 rumps.MenuItem("Open notes folder", callback=lambda _: subprocess.run(["open", str(NOTES_DIR)])),
-                self.watch_item, None,
+                self.watch_item, self.auto_item, None,
                 rumps.MenuItem("Quit meetnote", callback=self.quit),
             ]
             self.state, self.started, self.model = "idle", 0.0, None
@@ -402,8 +497,12 @@ def cmd_app(args):
             self.audio = self.folder / "audio.wav"
             self.stop_evt = threading.Event()
             self.started, self.state = time.time(), "recording"
+            self.auto_ended = False
             self.worker = threading.Thread(target=self.record_and_save, daemon=True)
             self.worker.start()
+            if self.auto_item.state:
+                threading.Thread(target=stop_when_meeting_ends, daemon=True,
+                                 args=(self.stop_evt, 20, lambda: setattr(self, "auto_ended", True))).start()
 
         def record_and_save(self):
             try:
@@ -412,7 +511,7 @@ def cmd_app(args):
                 if self.model is None:
                     self.model = load_model(args.model, args.engine)
                 md = finish(args, self.model, self.audio, self.folder)
-                notify("Meeting notes saved")
+                notify("Meeting ended: notes saved" if self.auto_ended else "Meeting notes saved")
                 subprocess.run(["open", str(md)])
             except Exception as e:  # keep the menu bar app alive; the audio stays on disk
                 notify(f"Error: {e}. Audio kept in {self.folder}")
@@ -426,6 +525,12 @@ def cmd_app(args):
             rumps.quit_application()
 
     app = MeetnoteApp()
+
+    def check_mic():
+        if not mic_works():
+            notify(MIC_BLOCKED)
+            subprocess.run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"])
+    threading.Thread(target=check_mic, daemon=True).start()  # asks for the mic at launch, not mid-meeting
     from AppKit import NSApplication
     NSApplication.sharedApplication().setActivationPolicy_(1)  # accessory: menu bar only, no Dock icon
     app.run()
@@ -453,6 +558,10 @@ def main(argv=None):
     r.add_argument("-d", "--device", type=int, default=None, help="input device number (see `meetnote devices`)")
     r.add_argument("--no-live", dest="live", action="store_false", help="don't show live transcript while recording")
     r.add_argument("--chunk", type=int, default=15, help="seconds per live preview chunk (default 15)")
+    r.add_argument("--no-auto-stop", dest="auto_stop", action="store_false",
+                   help="keep recording after the meeting app (Zoom, Teams, Meet…) stops using the mic")
+    r.add_argument("--end-after", type=int, default=20,
+                   help="seconds the meeting app must be off the mic before stopping (default 20)")
     r.set_defaults(func=cmd_record)
 
     t = sub.add_parser("transcribe", parents=[common], help="take notes from an existing audio/video file")

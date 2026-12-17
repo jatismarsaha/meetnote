@@ -30,9 +30,10 @@ A 🎙 icon appears in your menu bar, and comes back after every restart:
 - **Start recording**: the icon turns into 🔴 with a timer.
 - **Stop & save notes**: shows ⏳ while it transcribes, then opens `notes.md`.
 - **Ask when a meeting starts** (on by default): when Zoom, Teams, Meet or any app turns your mic on, a popup asks whether to start taking notes.
+- **Stop when the meeting ends** (on by default): once the meeting app has let go of the mic for 20 seconds, recording stops, the notes are saved and you get a notification. A recording with no meeting app, such as an in-person meeting, keeps going until you stop it.
 - **Open notes folder**.
 
-Remove it with `meetnote app --uninstall`. It replaces `meetnote watch --install`, so install only one of them. If you use a menu bar manager such as Bartender, Ice or the « button, the icon may start out hidden: hold ⌘ and drag 🎙 into the visible part of the menu bar.
+This puts **meetnote.app** in your Applications folder and starts it at every login. The first time it opens, macOS asks to let meetnote use the microphone: click **Allow**. If the mic is ever blocked, meetnote tells you and opens the Microphone settings page. Remove it with `meetnote app --uninstall`. It replaces `meetnote watch --install`, so install only one of them. If you use a menu bar manager such as Bartender, Ice or the « button, the icon may start out hidden: hold ⌘ and drag 🎙 into the visible part of the menu bar.
 
 ## Use from the Terminal
 
@@ -70,6 +71,10 @@ meetnote watch --install
 ```
 
 Turn it off any time with `meetnote watch --uninstall`. Options like `-m small -s` given to `watch` are used for the recordings it starts. The first time, macOS asks to let it control Terminal: click OK.
+
+### Automatic stop
+
+`meetnote record` stops by itself once the meeting app (Teams, Zoom, Meet, …) has stopped using the mic for 20 seconds. It works out which apps are using the mic, which needs macOS 14.2 or newer. Use `--end-after 60` to wait longer, or `--no-auto-stop` to stop only with Ctrl+C. Teams and Zoom let go of the mic when you leave the call. With Google Meet, press Leave or close the tab.
 
 ### Options
 
