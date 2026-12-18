@@ -30,6 +30,7 @@ A 🎙 icon appears in your menu bar, and comes back after every restart:
 - **Start recording**: the icon turns into 🔴 with a timer.
 - **Stop & save notes**: shows ⏳ while it transcribes, then opens `notes.md`.
 - **Ask when a meeting starts** (on by default): when Zoom, Teams, Meet or any app turns your mic on, a popup asks whether to start taking notes.
+- **Record screen video**: also records the whole screen, with the meeting's sound, as `screen.mov` next to the notes. Turn it on by default with `meetnote app --install --screen`.
 - **Stop when the meeting ends** (on by default): once the meeting app has let go of the mic for 20 seconds, recording stops, the notes are saved and you get a notification. A recording with no meeting app, such as an in-person meeting, keeps going until you stop it.
 - **Open notes folder**.
 - **Quit meetnote**: if a recording is running, it saves the notes first, then quits.
@@ -92,6 +93,7 @@ Turn it off any time with `meetnote watch --uninstall`. Options like `-m small -
 | `--chunk 15` | seconds of audio per live transcript line (at least 5) |
 | `--ollama-model llama3.2` | Ollama model for `-s` |
 | `--end-after 20` | seconds the meeting app must be off the mic before recording stops |
+| `--screen` | also record the full screen with sound as `screen.mov` |
 | `--no-auto-stop` | record until Ctrl+C, even after the meeting app leaves the mic |
 | `--interval 2` | `watch` only: seconds between mic checks |
 
@@ -123,6 +125,10 @@ Install [Ollama](https://ollama.com), then:
 ollama pull llama3.2
 meetnote record -t "Standup" -s
 ```
+
+### Screen video
+
+Add `--screen` (or tick **Record screen video** in the menu bar app) to also record the full screen as `screen.mov` in the meeting's folder. The video's sound includes both your mic and the Mac's own audio, so it has everyone's voices even on headphones (the notes still come from the mic). The first time, macOS asks to allow meetnote in **System Settings → Privacy & Security → Screen & System Audio Recording**; after allowing it, quit and reopen meetnote. Videos are shrunk to HEVC 1080p after the meeting, which takes a little while, and are still about 2–7 GB per hour depending on how much the screen moves, so watch your disk space.
 
 ### Recording Zoom / Meet / Teams audio
 

@@ -171,8 +171,8 @@ def write_notes(folder, title, segments, language, duration, summary, source, st
         f"- **Date:** {started:%Y-%m-%d %H:%M}",
         f"- **Duration:** {ts(duration)}",
         f"- **Language:** {language}",
-        f"- **Audio:** {source}", "",
-    ]
+        f"- **Audio:** {source}",
+    ] + (["- **Screen video:** screen.mov"] if (folder / "screen-raw.mov").exists() else []) + [""]
     if summary:
         lines += [summary, ""]
     lines += ["## Transcript", ""]
@@ -210,6 +210,52 @@ def finish(args, model, audio_path, folder, started=None, echo=True, audio=None)
     md = write_notes(folder, args.title, segments, language, duration, summary, source, started or dt.datetime.now())
     print(f"\nSaved: {md}")
     return md
+
+
+SCREEN_BLOCKED = ("macOS blocked the screen recording. Allow meetnote in System Settings > "
+                  "Privacy & Security > Screen & System Audio Recording, then quit and reopen meetnote.")
+
+
+def start_screen(folder):
+    """Start a full-screen video, with the Mac's sound (the other people) and the mic, using macOS screencapture."""
+    # stdin stays open because screencapture also stops at the end of its input
+    proc = subprocess.Popen(["screencapture", "-v", "-x", "-C", "-g", "-A", str(folder / "screen-raw.mov")],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    if proc.poll() is not None:  # it quits at once when macOS refuses the permission
+        notify(SCREEN_BLOCKED)
+        return None
+    proc.helpers = replayd_pids()
+    OWN_PIDS.update({proc.pid} | proc.helpers)
+    return proc
+
+
+def replayd_pids():
+    """macOS's recording service, which holds the mic for screencapture: it must not look like a meeting app."""
+    out = subprocess.run(["pgrep", "-x", "replayd"], capture_output=True, text=True).stdout
+    return {int(p) for p in out.split()}
+
+
+def stop_screen(proc):
+    proc.send_signal(signal.SIGINT)  # what Ctrl+C does: it finishes writing the movie
+    try:
+        proc.wait(60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    OWN_PIDS.difference_update({proc.pid} | proc.helpers)
+
+
+def shrink_screen(folder):
+    """Re-encode the raw recording (several GB an hour) to HEVC 1080p as screen.mov, keeping the raw file if that fails."""
+    raw, out = folder / "screen-raw.mov", folder / "screen.mov"
+    if not raw.exists():
+        return
+    r = subprocess.run(["avconvert", "-s", str(raw), "-p", "PresetHEVC1920x1080", "-o", str(out), "--replace"],
+                       capture_output=True)
+    if r.returncode == 0 and out.exists() and out.stat().st_size:
+        raw.unlink()
+    else:
+        raw.replace(out)
 
 
 def record_to(path, device=None, stop=None, on_chunk=None):
@@ -277,7 +323,12 @@ def cmd_record(args):
         threading.Thread(target=stop_when_meeting_ends, args=(stop, args.end_after), daemon=True).start()
     print(f"Recording to {audio_path}\nPress Ctrl+C to stop"
           f"{' (or it stops by itself when the meeting app leaves the mic)' if args.auto_stop else ''}.\n", file=sys.stderr)
-    record_to(audio_path, args.device, stop, on_chunk=on_chunk if args.live else None)
+    screen = start_screen(folder) if args.screen else None
+    try:
+        record_to(audio_path, args.device, stop, on_chunk=on_chunk if args.live else None)
+    finally:  # never leave the screen recorder running
+        if screen:
+            stop_screen(screen)
     print("\nStopped.", file=sys.stderr)
     if args.live:
         # two transcriptions on one MLX model crash the process: drop pending previews and let the current one end
@@ -289,6 +340,9 @@ def cmd_record(args):
         live_q.put(None)
         preview.join()
     finish(args, model, audio_path, folder, started)
+    if args.screen:
+        print("Compressing the screen video...", file=sys.stderr)
+        shrink_screen(folder)
 
 
 def cmd_transcribe(args):
@@ -363,11 +417,14 @@ def mic_users():
     return recording_pids(rows)
 
 
+OWN_PIDS = {os.getpid()}  # meetnote and its screen recorder, which also opens the mic
+
+
 def mic_in_use():
     """True if an app other than meetnote itself is using a microphone."""
     users = mic_users()
     if users is not None:
-        return bool(users - {os.getpid()})
+        return bool(users - OWN_PIDS)
     # older macOS: can only ask whether the default mic is on at all (meetnote's own recording included)
     dev = _prop(1, "dIn ", ctypes.c_uint32)  # kAudioHardwarePropertyDefaultInputDevice
     return bool(dev and _prop(dev, "gone", ctypes.c_uint32))  # kAudioDevicePropertyDeviceIsRunningSomewhere
@@ -433,6 +490,7 @@ def record_cmd(args, cmd="record"):
     out += [f"--language={args.language}"] if args.language else []
     out += [f"--context={args.context}"] if args.context else []
     out += ["--summarize"] if args.summarize else []
+    out += ["--screen"] if args.screen else []
     if cmd != "watch" and getattr(args, "device", None) is not None:
         out.append(f"--device={args.device}")
     if cmd == "watch":
@@ -623,10 +681,12 @@ def cmd_app(args):
             self.watch_item.state = True
             self.auto_item = rumps.MenuItem("Stop when the meeting ends", callback=self.toggle_watch)
             self.auto_item.state = True
+            self.screen_item = rumps.MenuItem("Record screen video", callback=self.toggle_watch)
+            self.screen_item.state = args.screen
             self.menu = [
                 self.toggle_item, None,
                 rumps.MenuItem("Open notes folder", callback=lambda _: subprocess.run(["open", str(NOTES_DIR)])),
-                self.watch_item, self.auto_item, None,
+                self.watch_item, self.auto_item, self.screen_item, None,
                 rumps.MenuItem("Quit meetnote", callback=self.quit),
             ]
             self.state, self.started, self.model = "idle", 0.0, None
@@ -692,9 +752,15 @@ def cmd_app(args):
 
         def record_and_save(self):
             try:
-                record_to(self.audio, args.device, self.stop_evt)
-                self.state = "saving"
+                screen = start_screen(self.folder) if self.screen_item.state else None
+                try:
+                    record_to(self.audio, args.device, self.stop_evt)
+                finally:  # never leave the screen recorder running
+                    self.state = "saving"
+                    if screen:
+                        stop_screen(screen)
                 md = finish(args, self.get_model(), self.audio, self.folder, self.started_at, echo=False)
+                shrink_screen(self.folder)
                 notify("Meeting ended: notes saved" if self.auto_ended else "Meeting notes saved")
                 subprocess.run(["open", str(md)])
             except (Exception, SystemExit) as e:  # keep the menu bar app alive; the audio stays on disk
@@ -765,6 +831,8 @@ def parser():
                         help="names, acronyms or topic to improve accuracy, e.g. 'Q3 roadmap, Priya, Kubernetes'")
     common.add_argument("-s", "--summarize", action="store_true",
                         help="add summary, decisions and action items using a local Ollama model")
+    common.add_argument("--screen", action="store_true",
+                        help="also record a full-screen video with the meeting's sound (screen.mov)")
     common.add_argument("--ollama-model", default="llama3.2", help="Ollama model for --summarize (default: llama3.2)")
 
     r = sub.add_parser("record", parents=[common], help="record from the mic and take notes")

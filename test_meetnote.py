@@ -42,7 +42,7 @@ assert SpeechTimestampsMap(speech[1:], 1000).get_original_time(0.5) == 4.5  # 0.
 
 # options survive app/watch --install: the generated command parses back to the same options
 a = meetnote.parser().parse_args(["app", "-t", "Q3 sync", "-m", "small", "-l", "hi", "--context=-dash, \"quote\"",
-                                  "-s", "--ollama-model", "qwen", "-d", "2"])
+                                  "-s", "--ollama-model", "qwen", "-d", "2", "--screen"])
 b = meetnote.parser().parse_args(meetnote.record_cmd(a, "app")[3:])
 assert {k: v for k, v in vars(a).items() if k != "func"} == {k: v for k, v in vars(b).items() if k != "func"}
 w = meetnote.parser().parse_args(["watch", "--interval", "5", "-t", "x"])
